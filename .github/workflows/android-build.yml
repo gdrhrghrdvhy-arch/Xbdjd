@@ -79,8 +79,8 @@ jobs:
                   applicationId "com.example.autosolver"
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName "1.2"
+                  versionCode 4
+                  versionName "1.3"
               }
 
               buildTypes {
@@ -208,6 +208,32 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/example/autosolver/Settings.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.content.Context
+
+          object Settings {
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+              fun threshold(ctx: Context): Double = prefs(ctx).getString("threshold", "0.86")!!.toDoubleOrNull() ?: 0.86
+              fun crop(ctx: Context): Int = prefs(ctx).getString("crop", "140")!!.toIntOrNull() ?: 140
+              fun delay(ctx: Context): Long = (prefs(ctx).getString("delay", "700")!!.toLongOrNull() ?: 700L)
+              fun dragMs(ctx: Context): Long = (prefs(ctx).getString("drag_ms", "400")!!.toLongOrNull() ?: 400L)
+              fun waitTriple(ctx: Context): Long = (prefs(ctx).getString("wait_triple", "1500")!!.toLongOrNull() ?: 1500L)
+
+              fun save(ctx: Context, th: String, cr: String, dl: String, dm: String, wt: String) {
+                  prefs(ctx).edit()
+                      .putString("threshold", th)
+                      .putString("crop", cr)
+                      .putString("delay", dl)
+                      .putString("drag_ms", dm)
+                      .putString("wait_triple", wt)
+                      .apply()
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/example/autosolver/Vision.kt <<'EOF'
           package com.example.autosolver
 
@@ -219,7 +245,7 @@ jobs:
           object Vision {
               data class Det(val id: String, val x: Int, val y: Int)
 
-              fun findAll(screen: Bitmap, templates: List<TemplateStore.Tpl>): List<Det> {
+              fun findAll(screen: Bitmap, templates: List<TemplateStore.Tpl>, threshold: Double): List<Det> {
                   val src = Mat()
                   Utils.bitmapToMat(screen, src)
                   Imgproc.cvtColor(src, src, Imgproc.COLOR_RGBA2GRAY)
@@ -235,7 +261,7 @@ jobs:
                       Imgproc.matchTemplate(src, tmat, match, Imgproc.TM_CCOEFF_NORMED)
 
                       val thr = Mat()
-                      Imgproc.threshold(match, thr, 0.86, 1.0, Imgproc.THRESH_BINARY)
+                      Imgproc.threshold(match, thr, threshold, 1.0, Imgproc.THRESH_BINARY)
 
                       val w = t.bmp.width
                       val h = t.bmp.height
@@ -321,11 +347,13 @@ jobs:
           import android.os.Build
           import android.os.Handler
           import android.os.IBinder
+          import android.text.InputType
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
           import android.view.WindowManager
           import android.widget.Button
+          import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.TextView
           import android.widget.Toast
@@ -343,12 +371,16 @@ jobs:
               private var w = 0
               private var h = 0
               private var overlay: View? = null
+              private var settingsPanel: View? = null
               private val ex = Executors.newSingleThreadExecutor()
+              private val wm by lazy { getSystemService(WindowManager::class.java) }
 
               @Volatile private var autoMode = false
               private var autoThread: Thread? = null
               private var autoBtn: Button? = null
               private var statusTv: TextView? = null
+
+              private var missCount = 0
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -426,7 +458,7 @@ jobs:
                       try {
                           if (autoMode) autoStep()
                       } catch (_: Exception) {}
-                      Thread.sleep(if (autoMode) 700 else 400)
+                      Thread.sleep(Settings.delay(this))
                   }
               }
 
@@ -438,87 +470,150 @@ jobs:
                   if (slots.size < 3) { setStatus("нет слотов"); return }
                   val acc = SolverAccessibility.instance ?: run { setStatus("нет accessibility"); return }
 
-                  val dets = Vision.findAll(bmp, tpls)
+                  val baseThr = Settings.threshold(this)
+                  val adaptive = when {
+                      missCount >= 6 -> (baseThr - 0.16).coerceAtLeast(0.55)
+                      missCount >= 3 -> (baseThr - 0.08).coerceAtLeast(0.60)
+                      else -> baseThr
+                  }
+
+                  val dets = Vision.findAll(bmp, tpls, adaptive)
                   val groups = dets.groupBy { it.id }.filter { it.value.size >= 3 }
-                  if (groups.isEmpty()) { setStatus("троек нет"); return }
+                  if (groups.isEmpty()) {
+                      missCount++
+                      setStatus("троек нет (thr=$adaptive)")
+                      return
+                  }
+                  missCount = 0
 
                   val list = groups.values.first()
                   val three = list.take(3)
+                  val dragMs = Settings.dragMs(this)
                   for (i in 0..2) {
                       val p = three[i]
                       val (sx, sy) = slots[i]
-                      acc.drag(p.x.toFloat(), p.y.toFloat(), sx.toFloat(), sy.toFloat(), 400)
-                      Thread.sleep(450)
+                      acc.drag(p.x.toFloat(), p.y.toFloat(), sx.toFloat(), sy.toFloat(), dragMs)
+                      Thread.sleep(dragMs + 50)
                   }
-                  setStatus("перетащил ${groups.values.sumOf { minOf(it.size, 3) }}")
-                  Thread.sleep(1500)
+                  setStatus("перетащил тройку (thr=$adaptive)")
+                  Thread.sleep(Settings.waitTriple(this))
               }
 
-              private fun showOverlay() {
-                  val wm = getSystemService(WindowManager::class.java)
-                  val lp = WindowManager.LayoutParams(
+              private fun overlayLp(): WindowManager.LayoutParams =
+                  WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
                       x = 30
-                      y = 300
+                      y = 200
                   }
 
+              private fun showOverlay() {
                   val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
                   autoBtn = Button(this).apply {
-                      text = "▶ АВТО"
+                      text = "▶ СТАРТ"
                       setOnClickListener {
                           autoMode = !autoMode
-                          text = if (autoMode) "■ СТОП" else "▶ АВТО"
+                          missCount = 0
+                          text = if (autoMode) "■ СТОП" else "▶ СТАРТ"
                           setStatus(if (autoMode) "авто включён" else "авто выключен")
                       }
                   }
 
-                  val bAdd = Button(this).apply { text = "＋ шаблон" }
+                  val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row1.addView(autoBtn)
+
+                  val bAdd = Button(this).apply { text = "＋" }
                   bAdd.setOnClickListener { startPick { x, y -> addTemplate(x, y) } }
+                  row1.addView(bAdd)
 
-                  val bSolve = Button(this).apply { text = "▶ шаг" }
-                  bSolve.setOnClickListener { ex.execute { autoStep() } }
-
-                  val bSlots = Button(this).apply { text = "◉ слоты" }
+                  val bSlots = Button(this).apply { text = "◉" }
                   bSlots.setOnClickListener { pickSlots() }
+                  row1.addView(bSlots)
 
-                  val bClear = Button(this).apply { text = "🧹 шаблоны" }
-                  bClear.setOnClickListener { clearTemplates() }
+                  val bSettings = Button(this).apply { text = "⚙" }
+                  bSettings.setOnClickListener { showSettings() }
+                  row1.addView(bSettings)
 
-                  val bHide = Button(this).apply { text = "✕" }
-                  bHide.setOnClickListener { stopSelf() }
+                  val bClose = Button(this).apply { text = "✕" }
+                  bClose.setOnClickListener { stopSelf() }
+                  row1.addView(bClose)
 
                   statusTv = TextView(this).apply {
                       text = "готов"
                       textSize = 12f
                   }
 
-                  box.addView(autoBtn)
-                  box.addView(bAdd)
-                  box.addView(bSolve)
-                  box.addView(bSlots)
-                  box.addView(bClear)
+                  box.addView(row1)
                   box.addView(statusTv)
-                  box.addView(bHide)
 
-                  wm.addView(box, lp)
+                  wm.addView(box, overlayLp())
                   overlay = box
               }
 
-              private fun clearTemplates() {
-                  TemplateStore.dir(this).listFiles()?.forEach { it.delete() }
-                  toast("шаблоны удалены")
+              private fun showSettings() {
+                  if (settingsPanel != null) return
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(24, 24, 24, 24)
+                  }
+
+                  fun field(label: String, value: String): EditText {
+                      val tv = TextView(this).apply { text = label; textSize = 13f }
+                      val et = EditText(this).apply {
+                          setText(value)
+                          inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                          textSize = 14f
+                      }
+                      box.addView(tv); box.addView(et)
+                      return et
+                  }
+
+                  val etThr = field("Порог (0.5–0.99)", Settings.threshold(this).toString())
+                  val etCrop = field("Размер кропа, px", Settings.crop(this).toString())
+                  val etDelay = field("Пауза цикла, мс", Settings.delay(this).toString())
+                  val etDrag = field("Длительность драга, мс", Settings.dragMs(this).toString())
+                  val etWait = field("Пауза после тройки, мс", Settings.waitTriple(this).toString())
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val bSave = Button(this).apply { text = "Сохранить" }
+                  bSave.setOnClickListener {
+                      Settings.save(this, etThr.text.toString(), etCrop.text.toString(),
+                          etDelay.text.toString(), etDrag.text.toString(), etWait.text.toString())
+                      toast("настройки сохранены")
+                      wm.removeView(settingsPanel)
+                      settingsPanel = null
+                  }
+                  val bCancel = Button(this).apply { text = "Закрыть" }
+                  bCancel.setOnClickListener {
+                      wm.removeView(settingsPanel)
+                      settingsPanel = null
+                  }
+                  row.addView(bSave); row.addView(bCancel)
+                  box.addView(row)
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.CENTER
+                  }
+                  wm.addView(box, lp)
+                  settingsPanel = box
               }
 
               private fun startPick(onPick: (Int, Int) -> Unit) {
-                  val wm = getSystemService(WindowManager::class.java)
                   val v = View(this)
                   v.setOnTouchListener { _, ev ->
                       if (ev.action == MotionEvent.ACTION_UP) {
@@ -531,7 +626,8 @@ jobs:
                       WindowManager.LayoutParams.MATCH_PARENT,
                       WindowManager.LayoutParams.MATCH_PARENT,
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   )
                   wm.addView(v, lp)
@@ -541,12 +637,12 @@ jobs:
                   ex.execute {
                       val bmp = grab()
                       if (bmp == null) { toast("нет кадра"); return@execute }
-                      val size = 140
+                      val size = Settings.crop(this)
                       val left = (x - size / 2).coerceIn(0, bmp.width - size)
                       val top = (y - size / 2).coerceIn(0, bmp.height - size)
                       val crop = Bitmap.createBitmap(bmp, left, top, size, size)
                       TemplateStore.save(this, crop)
-                      toast("шаблон сохранён")
+                      toast("шаблон сохранён ($size px)")
                   }
               }
 
@@ -576,9 +672,8 @@ jobs:
                   vd?.release()
                   projection?.stop()
                   ir?.close()
-                  overlay?.let {
-                      (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it)
-                  }
+                  overlay?.let { wm.removeView(it) }
+                  settingsPanel?.let { wm.removeView(it) }
                   super.onDestroy()
               }
           }
@@ -619,6 +714,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  try { org.opencv.android.OpenCVLoader.initLocal() } catch (_: Throwable) {}
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
