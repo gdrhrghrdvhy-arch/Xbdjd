@@ -79,8 +79,8 @@ jobs:
                   applicationId "com.example.autosolver"
                   minSdk 26
                   targetSdk 34
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
 
               buildTypes {
@@ -213,7 +213,6 @@ jobs:
 
           import android.graphics.Bitmap
           import org.opencv.android.Utils
-          import org.opencv.core.Core
           import org.opencv.core.Mat
           import org.opencv.imgproc.Imgproc
 
@@ -232,28 +231,33 @@ jobs:
                       Utils.bitmapToMat(t.bmp, tmat)
                       Imgproc.cvtColor(tmat, tmat, Imgproc.COLOR_RGBA2GRAY)
 
-                      val out = Mat()
-                      Imgproc.matchTemplate(src, tmat, out, Imgproc.TM_CCOEFF_NORMED)
-                      Core.threshold(out, out, 0.86, 1.0, Imgproc.THRESH_BINARY)
+                      val match = Mat()
+                      Imgproc.matchTemplate(src, tmat, match, Imgproc.TM_CCOEFF_NORMED)
 
-                      if (Core.countNonZero(out) > 0) {
-                          val idx = Mat()
-                          Core.findNonZero(out, idx)
-                          val w = t.bmp.width
-                          val h = t.bmp.height
-                          val seen = mutableSetOf<Pair<Int, Int>>()
+                      val thr = Mat()
+                      Imgproc.threshold(match, thr, 0.86, 1.0, Imgproc.THRESH_BINARY)
 
-                          for (i in 0 until idx.total().toInt()) {
-                              val row = idx.get(i, 0) ?: continue
-                              val px = row[0].toInt()
-                              val py = row[1].toInt()
-                              val key = (px / (w / 2)) to (py / (h / 2))
-                              if (seen.add(key)) res.add(Det(t.id, px + w / 2, py + h / 2))
+                      val w = t.bmp.width
+                      val h = t.bmp.height
+                      val cols = thr.cols()
+                      val rows = thr.rows()
+                      val seen = mutableSetOf<Pair<Int, Int>>()
+
+                      for (y in 0 until rows) {
+                          for (x in 0 until cols) {
+                              val v = thr.get(y, x)[0]
+                              if (v > 0.5) {
+                                  val key = (x / (w / 2)) to (y / (h / 2))
+                                  if (seen.add(key)) {
+                                      res.add(Det(t.id, x + w / 2, y + h / 2))
+                                  }
+                              }
                           }
-                          idx.release()
                       }
+
                       tmat.release()
-                      out.release()
+                      match.release()
+                      thr.release()
                   }
 
                   src.release()
