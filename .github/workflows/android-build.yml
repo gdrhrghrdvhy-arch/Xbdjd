@@ -1,0 +1,667 @@
+name: AutoSolver Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install SDK packages
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Prepare project
+        run: |
+          set -e
+
+          mkdir -p app/src/main/java/com/example/autosolver
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoSolver"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.autosolver'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.autosolver"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName "1.1"
+              }
+
+              buildTypes {
+                  release { minifyEnabled false }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'org.opencv:opencv:4.9.0'
+          }
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">AutoSolver</string>
+              <string name="accessibility_desc">Автоматическое перетаскивание предметов</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="100"/>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="AutoSolver"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptureService"
+                      android:foregroundServiceType="mediaProjection"
+                      android:exported="false"/>
+
+                  <service
+                      android:name=".SolverAccessibility"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/autosolver/TemplateStore.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import java.io.File
+
+          object TemplateStore {
+              data class Tpl(val id: String, val bmp: Bitmap)
+
+              fun dir(ctx: Context): File =
+                  File(ctx.filesDir, "templates").apply { mkdirs() }
+
+              fun save(ctx: Context, bmp: Bitmap): String {
+                  val id = System.currentTimeMillis().toString()
+                  val f = File(dir(ctx), "$id.png")
+                  f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                  return id
+              }
+
+              fun load(ctx: Context): List<Tpl> =
+                  dir(ctx).listFiles()
+                      ?.filter { it.name.endsWith(".png") }
+                      ?.map {
+                          val b = BitmapFactory.decodeFile(it.absolutePath)
+                          Tpl(it.nameWithoutExtension, b)
+                      } ?: emptyList()
+
+              fun saveSlots(ctx: Context, pts: List<Pair<Int, Int>>) {
+                  ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                      .putString("slots", pts.joinToString(";") { "${it.first},${it.second}" })
+                      .apply()
+              }
+
+              fun loadSlots(ctx: Context): List<Pair<Int, Int>> {
+                  val s = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                      .getString("slots", "") ?: ""
+                  if (s.isEmpty()) return emptyList()
+                  return s.split(";").mapNotNull {
+                      val a = it.split(",")
+                      if (a.size == 2) a[0].toInt() to a[1].toInt() else null
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/autosolver/Vision.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.graphics.Bitmap
+          import org.opencv.android.Utils
+          import org.opencv.core.Core
+          import org.opencv.core.Mat
+          import org.opencv.imgproc.Imgproc
+
+          object Vision {
+              data class Det(val id: String, val x: Int, val y: Int)
+
+              fun findAll(screen: Bitmap, templates: List<TemplateStore.Tpl>): List<Det> {
+                  val src = Mat()
+                  Utils.bitmapToMat(screen, src)
+                  Imgproc.cvtColor(src, src, Imgproc.COLOR_RGBA2GRAY)
+
+                  val res = mutableListOf<Det>()
+
+                  for (t in templates) {
+                      val tmat = Mat()
+                      Utils.bitmapToMat(t.bmp, tmat)
+                      Imgproc.cvtColor(tmat, tmat, Imgproc.COLOR_RGBA2GRAY)
+
+                      val out = Mat()
+                      Imgproc.matchTemplate(src, tmat, out, Imgproc.TM_CCOEFF_NORMED)
+                      Core.threshold(out, out, 0.86, 1.0, Imgproc.THRESH_BINARY)
+
+                      if (Core.countNonZero(out) > 0) {
+                          val idx = Mat()
+                          Core.findNonZero(out, idx)
+                          val w = t.bmp.width
+                          val h = t.bmp.height
+                          val seen = mutableSetOf<Pair<Int, Int>>()
+
+                          for (i in 0 until idx.total().toInt()) {
+                              val row = idx.get(i, 0) ?: continue
+                              val px = row[0].toInt()
+                              val py = row[1].toInt()
+                              val key = (px / (w / 2)) to (py / (h / 2))
+                              if (seen.add(key)) res.add(Det(t.id, px + w / 2, py + h / 2))
+                          }
+                          idx.release()
+                      }
+                      tmat.release()
+                      out.release()
+                  }
+
+                  src.release()
+                  return res
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/autosolver/SolverAccessibility.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+
+          class SolverAccessibility : AccessibilityService() {
+              companion object { var instance: SolverAccessibility? = null }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onDestroy() {
+                  instance = null
+                  super.onDestroy()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun drag(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+                  val path = Path().apply {
+                      moveTo(x1, y1)
+                      lineTo(x2, y2)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(path, 0, ms)
+                  val g = GestureDescription.Builder().addStroke(stroke).build()
+                  dispatchGesture(g, null, null)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/autosolver/CaptureService.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.concurrent.Executors
+
+          class CaptureService : Service() {
+              companion object {
+                  const val CH_ID = "auto"
+                  var instance: CaptureService? = null
+              }
+
+              private var projection: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var ir: ImageReader? = null
+              private var w = 0
+              private var h = 0
+              private var overlay: View? = null
+              private val ex = Executors.newSingleThreadExecutor()
+
+              @Volatile private var autoMode = false
+              private var autoThread: Thread? = null
+              private var autoBtn: Button? = null
+              private var statusTv: TextView? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  instance = this
+                  startForeground(1, makeNotif())
+
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data = intent?.getParcelableExtra<Intent>("data")
+                  if (data != null) initProjection(code, data)
+                  if (overlay == null) showOverlay()
+
+                  if (autoThread == null) {
+                      autoThread = Thread { autoLoop() }.also { it.start() }
+                  }
+                  return START_STICKY
+              }
+
+              private fun makeNotif(): Notification {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(
+                          NotificationChannel(CH_ID, "AutoSolver", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  return Notification.Builder(this, CH_ID)
+                      .setContentTitle("AutoSolver")
+                      .setContentText("захват экрана")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+              }
+
+              private fun initProjection(code: Int, data: Intent) {
+                  val mgr = getSystemService(MediaProjectionManager::class.java)
+                  projection = mgr.getMediaProjection(code, data)
+
+                  val dm = resources.displayMetrics
+                  w = dm.widthPixels
+                  h = dm.heightPixels
+
+                  ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  vd = projection?.createVirtualDisplay(
+                      "auto", w, h, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      ir?.surface, null, null
+                  )
+              }
+
+              private fun grab(): Bitmap? {
+                  val r = ir ?: return null
+                  val img = r.acquireLatestImage() ?: return null
+                  try {
+                      val plane = img.planes[0]
+                      val buffer = plane.buffer
+                      val rowPadding = plane.rowStride - plane.pixelStride * w
+                      val bmpW = w + rowPadding / plane.pixelStride
+                      val tmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
+                      tmp.copyPixelsFromBuffer(buffer)
+                      return Bitmap.createBitmap(tmp, 0, 0, w, h)
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              private fun toast(s: String) {
+                  Handler(mainLooper).post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+              }
+
+              private fun setStatus(s: String) {
+                  Handler(mainLooper).post { statusTv?.text = s }
+              }
+
+              private fun autoLoop() {
+                  while (true) {
+                      try {
+                          if (autoMode) autoStep()
+                      } catch (_: Exception) {}
+                      Thread.sleep(if (autoMode) 700 else 400)
+                  }
+              }
+
+              private fun autoStep() {
+                  val bmp = grab() ?: return
+                  val tpls = TemplateStore.load(this)
+                  if (tpls.isEmpty()) { setStatus("нет шаблонов"); return }
+                  val slots = TemplateStore.loadSlots(this)
+                  if (slots.size < 3) { setStatus("нет слотов"); return }
+                  val acc = SolverAccessibility.instance ?: run { setStatus("нет accessibility"); return }
+
+                  val dets = Vision.findAll(bmp, tpls)
+                  val groups = dets.groupBy { it.id }.filter { it.value.size >= 3 }
+                  if (groups.isEmpty()) { setStatus("троек нет"); return }
+
+                  val list = groups.values.first()
+                  val three = list.take(3)
+                  for (i in 0..2) {
+                      val p = three[i]
+                      val (sx, sy) = slots[i]
+                      acc.drag(p.x.toFloat(), p.y.toFloat(), sx.toFloat(), sy.toFloat(), 400)
+                      Thread.sleep(450)
+                  }
+                  setStatus("перетащил ${groups.values.sumOf { minOf(it.size, 3) }}")
+                  Thread.sleep(1500)
+              }
+
+              private fun showOverlay() {
+                  val wm = getSystemService(WindowManager::class.java)
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 30
+                      y = 300
+                  }
+
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+                  autoBtn = Button(this).apply {
+                      text = "▶ АВТО"
+                      setOnClickListener {
+                          autoMode = !autoMode
+                          text = if (autoMode) "■ СТОП" else "▶ АВТО"
+                          setStatus(if (autoMode) "авто включён" else "авто выключен")
+                      }
+                  }
+
+                  val bAdd = Button(this).apply { text = "＋ шаблон" }
+                  bAdd.setOnClickListener { startPick { x, y -> addTemplate(x, y) } }
+
+                  val bSolve = Button(this).apply { text = "▶ шаг" }
+                  bSolve.setOnClickListener { ex.execute { autoStep() } }
+
+                  val bSlots = Button(this).apply { text = "◉ слоты" }
+                  bSlots.setOnClickListener { pickSlots() }
+
+                  val bClear = Button(this).apply { text = "🧹 шаблоны" }
+                  bClear.setOnClickListener { clearTemplates() }
+
+                  val bHide = Button(this).apply { text = "✕" }
+                  bHide.setOnClickListener { stopSelf() }
+
+                  statusTv = TextView(this).apply {
+                      text = "готов"
+                      textSize = 12f
+                  }
+
+                  box.addView(autoBtn)
+                  box.addView(bAdd)
+                  box.addView(bSolve)
+                  box.addView(bSlots)
+                  box.addView(bClear)
+                  box.addView(statusTv)
+                  box.addView(bHide)
+
+                  wm.addView(box, lp)
+                  overlay = box
+              }
+
+              private fun clearTemplates() {
+                  TemplateStore.dir(this).listFiles()?.forEach { it.delete() }
+                  toast("шаблоны удалены")
+              }
+
+              private fun startPick(onPick: (Int, Int) -> Unit) {
+                  val wm = getSystemService(WindowManager::class.java)
+                  val v = View(this)
+                  v.setOnTouchListener { _, ev ->
+                      if (ev.action == MotionEvent.ACTION_UP) {
+                          onPick(ev.rawX.toInt(), ev.rawY.toInt())
+                          wm.removeView(v)
+                      }
+                      true
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  wm.addView(v, lp)
+              }
+
+              private fun addTemplate(x: Int, y: Int) {
+                  ex.execute {
+                      val bmp = grab()
+                      if (bmp == null) { toast("нет кадра"); return@execute }
+                      val size = 140
+                      val left = (x - size / 2).coerceIn(0, bmp.width - size)
+                      val top = (y - size / 2).coerceIn(0, bmp.height - size)
+                      val crop = Bitmap.createBitmap(bmp, left, top, size, size)
+                      TemplateStore.save(this, crop)
+                      toast("шаблон сохранён")
+                  }
+              }
+
+              private var slotPts = mutableListOf<Pair<Int, Int>>()
+
+              private fun pickSlots() {
+                  slotPts = mutableListOf()
+                  toast("тапни по 3 слотам по очереди")
+                  pickOneSlot()
+              }
+
+              private fun pickOneSlot() {
+                  startPick { x, y ->
+                      slotPts.add(x to y)
+                      if (slotPts.size < 3) pickOneSlot()
+                      else {
+                          TemplateStore.saveSlots(this, slotPts)
+                          toast("слоты сохранены: ${slotPts.size}")
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  autoMode = false
+                  instance = null
+                  autoThread?.interrupt()
+                  vd?.release()
+                  projection?.stop()
+                  ir?.close()
+                  overlay?.let {
+                      (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it)
+                  }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/autosolver/MainActivity.kt <<'EOF'
+          package com.example.autosolver
+
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var status: TextView
+
+              private val reqCapture = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { res ->
+                  if (res.resultCode == RESULT_OK && res.data != null) {
+                      val i = Intent(this, CaptureService::class.java).apply {
+                          putExtra("code", res.resultCode)
+                          putExtra("data", res.data)
+                      }
+                      startForegroundService(i)
+                      status.text = "Захват запущен"
+                  } else {
+                      status.text = "Захват отклонён"
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+
+                  val title = TextView(this).apply { text = "AutoSolver"; textSize = 22f }
+                  status = TextView(this).apply { text = "..."; textSize = 14f }
+
+                  val b1 = Button(this).apply { text = "1. Разрешить захват экрана" }
+                  b1.setOnClickListener {
+                      val mgr = getSystemService(MediaProjectionManager::class.java)
+                      reqCapture.launch(mgr.createScreenCaptureIntent())
+                  }
+
+                  val b2 = Button(this).apply { text = "2. Включить спец. возможности" }
+                  b2.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+
+                  val b3 = Button(this).apply { text = "3. Разрешить оверлей" }
+                  b3.setOnClickListener {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  }
+
+                  val b4 = Button(this).apply { text = "4. Остановить" }
+                  b4.setOnClickListener {
+                      stopService(Intent(this, CaptureService::class.java))
+                      status.text = "Остановлено"
+                  }
+
+                  root.addView(title); root.addView(status)
+                  root.addView(b1); root.addView(b2); root.addView(b3); root.addView(b4)
+
+                  setContentView(root)
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: autosolver-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
